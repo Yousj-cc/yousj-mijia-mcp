@@ -14,7 +14,7 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use rand::RngCore;
 use rc4::{KeyInit, Rc4, StreamCipher};
 use sha1::{Digest as _, Sha1};
-use sha2::{Digest as _, Sha256};
+use sha2::Sha256;
 use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -68,7 +68,7 @@ pub fn signed_nonce(ssecurity: &str, nonce: &str) -> Result<(String, Vec<u8>)> {
 /// RC4 with the first 1024 keystream bytes dropped (Xiaomi variant).
 /// Encryption and decryption are the same operation.
 pub fn rc4_crypt(key: &[u8], data: &[u8]) -> Result<Vec<u8>> {
-    let mut cipher = Rc4::new_from_slice(key).map_err(|_| CryptoError::BadKeyLength)?;
+    let mut cipher = Rc4::<rc4::consts::U32>::new_from_slice(key).map_err(|_| CryptoError::BadKeyLength)?;
     let mut drop = [0u8; 1024];
     cipher.apply_keystream(&mut drop);
     let mut buf = data.to_vec();
