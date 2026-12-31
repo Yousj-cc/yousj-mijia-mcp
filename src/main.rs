@@ -32,11 +32,41 @@ struct ColorTempParams {
     kelvin: u32,
 }
 
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+struct GetPropertyParams {
+    /// Mi Home device id, as returned by list_devices.
+    device_id: String,
+    /// MIoT service instance id.
+    siid: u32,
+    /// MIoT property instance id within the service.
+    piid: u32,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+struct SetPropertyParams {
+    /// Mi Home device id, as returned by list_devices.
+    device_id: String,
+    /// MIoT service instance id.
+    siid: u32,
+    /// MIoT property instance id within the service.
+    piid: u32,
+    /// New property value as a JSON string, e.g. "true", "50" or "\"auto\"".
+    value_json: String,
+}
+
 #[derive(Clone)]
 struct LampServer;
 
 #[tool_router(server_handler)]
 impl LampServer {
+    #[tool(description = "Start QR-code login; scan the returned QR code with the Mi Home app to confirm")]
+    async fn login_qr(&self) -> String {
+        match mi_login_qr().await {
+            Ok(result) => result,
+            Err(error) => error,
+        }
+    }
+
     #[tool(description = "List Mi Home devices on the account")]
     async fn list_devices(&self) -> String {
         match mi_list_devices().await {
@@ -88,10 +118,43 @@ impl LampServer {
             Err(error) => error,
         }
     }
+
+    #[tool(description = "Read a MIoT property by device_id, siid and piid")]
+    async fn get_property(
+        &self,
+        Parameters(params): Parameters<GetPropertyParams>,
+    ) -> String {
+        match mi_get_property(&params.device_id, params.siid, params.piid).await {
+            Ok(result) => result,
+            Err(error) => error,
+        }
+    }
+
+    #[tool(description = "Write a MIoT property by device_id, siid and piid; value_json is a JSON string")]
+    async fn set_property(
+        &self,
+        Parameters(params): Parameters<SetPropertyParams>,
+    ) -> String {
+        match mi_set_property(
+            &params.device_id,
+            params.siid,
+            params.piid,
+            &params.value_json,
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(error) => error,
+        }
+    }
 }
 
 // Mi Home protocol stubs. The protocol group replaces these bodies with the
 // real implementation; the tool layer above stays unchanged.
+
+async fn mi_login_qr() -> Result<String, String> {
+    Err("未接米家协议".to_string())
+}
 
 async fn mi_list_devices() -> Result<String, String> {
     Err("未接米家协议".to_string())
@@ -106,6 +169,23 @@ async fn mi_set_brightness(_device_id: &str, _brightness: u8) -> Result<String, 
 }
 
 async fn mi_set_color_temp(_device_id: &str, _kelvin: u32) -> Result<String, String> {
+    Err("未接米家协议".to_string())
+}
+
+async fn mi_get_property(
+    _device_id: &str,
+    _siid: u32,
+    _piid: u32,
+) -> Result<String, String> {
+    Err("未接米家协议".to_string())
+}
+
+async fn mi_set_property(
+    _device_id: &str,
+    _siid: u32,
+    _piid: u32,
+    _value_json: &str,
+) -> Result<String, String> {
     Err("未接米家协议".to_string())
 }
 
