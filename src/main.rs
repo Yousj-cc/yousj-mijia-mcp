@@ -1,14 +1,32 @@
-//! Yousj Mijia MCP server framework.
+//! Yousj Mijia MCP server.
 //!
 //! Tools-only MCP server over stdio, built on the official rmcp SDK.
-//! The Mi Home protocol functions at the bottom are stubs: the protocol
-//! group replaces their bodies with the real cloud implementation.
+//! Login is by QR code scanned with the Mi Home app; the resulting
+//! session is cached on disk (mode 0600) so later starts skip the scan.
+//! Cameras are excluded from list_devices: the cloud cannot reach into
+//! the home LAN for live video.
 //!
-//! stdout carries the MCP protocol, so any logging must go to stderr.
+//! Protocol notes (reverse-engineered, no official Xiaomi docs): see
+//! auth.rs / crypto.rs / gate.rs / spec.rs and the notes/ directory.
+//! stdout carries the MCP protocol, so any logging goes to stderr.
 
+mod auth;
+mod crypto;
+mod gate;
+mod spec;
+
+use auth::{AuthClient, AuthError, Session};
+use gate::{CloudGate, DeviceListCache};
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::transport::stdio;
 use rmcp::{schemars, tool, tool_router, ServiceExt};
+use spec::SpecClient;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::OnceLock;
+use tokio::sync::Mutex;
+
+const REGION: &str = "cn";
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 struct DeviceParams {
@@ -67,7 +85,7 @@ impl LampServer {
         }
     }
 
-    #[tool(description = "List Mi Home devices on the account")]
+    #[tool(description = "List Mi Home devices on the account (cameras excluded)")]
     async fn list_devices(&self) -> String {
         match mi_list_devices().await {
             Ok(devices) => devices,
@@ -149,48 +167,347 @@ impl LampServer {
     }
 }
 
-// Mi Home protocol stubs. The protocol group replaces these bodies with the
-// real implementation; the tool layer above stays unchanged.
+// ---------------------------------------------------------------------------
+// Application state
+// ---------------------------------------------------------------------------
+
+struct App {
+    /// QR login client; its cookie jar must survive begin -> wait.
+    login_auth: Mutex<AuthClient>,
+    /// Cloud API client (connection pool reuse; api_call takes &self).
+    api_auth: AuthClient,
+    session: Mutex<Option<Session>>,
+    gate: CloudGate,
+    device_cache: DeviceListCache,
+    spec: Mutex<SpecClient>,
+    /// did -> model, filled by list_devices for lamp spec resolution.
+    device_models: Mutex<HashMap<String, String>>,
+    state_dir: PathBuf,
+}
+
+fn state_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("YOUSJ_MIJIA_HOME") {
+        if !dir.is_empty() {
+            return PathBuf::from(dir);
+        }
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    PathBuf::from(home).join(".yousj-mijia")
+}
+
+fn load_session(dir: &PathBuf) -> Option<Session> {
+    let text = std::fs::read_to_string(dir.join("session.json")).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+fn save_session(dir: &PathBuf, session: &Session) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    let path = dir.join("session.json");
+    let tmp = dir.join("session.json.tmp");
+    let text = serde_json::to_string(session).map_err(|e| e.to_string())?;
+    std::fs::write(&tmp, text).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&tmp, &path).map_err(|e| format!("rename session: {e}"))?;
+    Ok(())
+}
+
+fn app_state() -> &'static App {
+    static APP: OnceLock<App> = OnceLock::new();
+    APP.get_or_init(|| {
+        let dir = state_dir();
+        let session = load_session(&dir);
+        let device_id = session.as_ref().map(|s| s.device_id.clone());
+        let login_auth = AuthClient::new(device_id.clone())
+            .expect("build login http client");
+        let api_auth =
+            AuthClient::new(device_id).expect("build api http client");
+        App {
+            login_auth: Mutex::new(login_auth),
+            api_auth,
+            session: Mutex::new(session),
+            gate: CloudGate::default(),
+            device_cache: DeviceListCache::default(),
+            spec: Mutex::new(SpecClient::new(dir.join("spec_cache"))),
+            device_models: Mutex::new(HashMap::new()),
+            state_dir: dir,
+        }
+    })
+}
+
+async fn current_session() -> Result<Session, String> {
+    app_state()
+        .session
+        .lock()
+        .await
+        .clone()
+        .ok_or_else(|| "未登录：先调用 login_qr，用米家 App 扫码确认".to_string())
+}
+
+/// One cloud API call through the gate. `wait_second` becomes a hard
+/// cooldown inside the gate and an error here; never auto-retried.
+async fn cloud_call(path: &str, data: serde_json::Value) -> Result<serde_json::Value, String> {
+    let app = app_state();
+    let session = current_session().await?;
+    let data_json = data.to_string();
+    let _permit = app.gate.acquire().await;
+    let result = app
+        .api_auth
+        .api_call(&session, REGION, path, &data_json)
+        .await;
+    match &result {
+        Err(AuthError::RateLimited { wait_second }) => {
+            app.gate.note_finished(Some(*wait_second));
+        }
+        _ => app.gate.note_finished(None),
+    }
+    result.map_err(|e| e.to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Protocol implementation
+// ---------------------------------------------------------------------------
 
 async fn mi_login_qr() -> Result<String, String> {
-    Err("未接米家协议".to_string())
+    let app = app_state();
+    let qr = {
+        let mut auth = app.login_auth.lock().await;
+        auth.begin_qr_login().await.map_err(|e| e.to_string())?
+    };
+    let login_url = qr.login_url.clone();
+    let timeout_secs = qr.timeout_secs;
+    // Wait for the scan in the background so this tool returns the QR
+    // immediately; on success the session is cached for every later call.
+    tokio::spawn(async move {
+        let app = app_state();
+        let mut auth = app.login_auth.lock().await;
+        match auth.wait_qr_login(&qr).await {
+            Ok(session) => {
+                if let Err(e) = save_session(&app.state_dir, &session) {
+                    eprintln!("yousj-mijia: save session failed: {e}");
+                }
+                *app.session.lock().await = Some(session);
+                eprintln!("yousj-mijia: qr login ok, session cached");
+            }
+            Err(e) => {
+                eprintln!("yousj-mijia: qr login failed: {e}");
+            }
+        }
+    });
+    Ok(format!(
+        "请用米家 App 扫描二维码确认登录（{timeout_secs} 秒内有效）。\n\
+         把下面这个链接生成二维码后扫一扫，或在能打开米家扫码的设备上打开：\n{login_url}\n\
+         扫码确认后 session 会自动缓存，之后直接调用 list_devices 即可，不用再扫。"
+    ))
+}
+
+fn is_camera(device: &serde_json::Value) -> bool {
+    let model = device
+        .get("model")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let name = device.get("name").and_then(|v| v.as_str()).unwrap_or("");
+    model.contains("camera")
+        || name.contains("摄像机")
+        || name.contains("摄像头")
+}
+
+/// Fetch (or reuse cached) raw device_list value and refresh did->model.
+async fn fetch_device_list() -> Result<serde_json::Value, String> {
+    let app = app_state();
+    if let Some(cached) = app.device_cache.get_fresh() {
+        remember_models(&cached).await;
+        return Ok(cached);
+    }
+    let value = cloud_call(
+        "/home/device_list",
+        serde_json::json!({"getVirtualModel": false, "getHuamiDevices": 0}),
+    )
+    .await?;
+    app.device_cache.put(value.clone());
+    remember_models(&value).await;
+    Ok(value)
+}
+
+async fn remember_models(value: &serde_json::Value) {
+    let mut models = app_state().device_models.lock().await;
+    if let Some(list) = value
+        .get("result")
+        .and_then(|r| r.get("list"))
+        .and_then(|v| v.as_array())
+    {
+        for device in list {
+            if let (Some(did), Some(model)) = (
+                device.get("did").and_then(|v| v.as_str()),
+                device.get("model").and_then(|v| v.as_str()),
+            ) {
+                models.insert(did.to_string(), model.to_string());
+            }
+        }
+    }
 }
 
 async fn mi_list_devices() -> Result<String, String> {
-    Err("未接米家协议".to_string())
+    let value = fetch_device_list().await?;
+    let list = value
+        .get("result")
+        .and_then(|r| r.get("list"))
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| format!("device_list 响应里没有 result.list: {value}"))?;
+    let devices: Vec<serde_json::Value> = list
+        .iter()
+        .filter(|device| !is_camera(device))
+        .map(|device| {
+            serde_json::json!({
+                "name": device.get("name"),
+                "device_id": device.get("did"),
+                "model": device.get("model"),
+                "online": device.get("isOnline"),
+            })
+        })
+        .collect();
+    Ok(serde_json::to_string_pretty(&devices).unwrap_or_else(|_| "[]".to_string()))
 }
 
-async fn mi_set_power(_device_id: &str, _on: bool) -> Result<String, String> {
-    Err("未接米家协议".to_string())
+async fn model_of(device_id: &str) -> Result<String, String> {
+    if let Some(model) = app_state().device_models.lock().await.get(device_id) {
+        return Ok(model.clone());
+    }
+    // Not seen yet: one (cached) device_list pass, then look again.
+    let _ = fetch_device_list().await?;
+    app_state()
+        .device_models
+        .lock()
+        .await
+        .get(device_id)
+        .cloned()
+        .ok_or_else(|| {
+            format!("找不到 device_id={device_id} 对应的型号，先调用 list_devices 确认")
+        })
 }
 
-async fn mi_set_brightness(_device_id: &str, _brightness: u8) -> Result<String, String> {
-    Err("未接米家协议".to_string())
+async fn set_prop(
+    device_id: &str,
+    siid: u32,
+    piid: u32,
+    value: serde_json::Value,
+) -> Result<String, String> {
+    let resp = cloud_call(
+        "/miotspec/prop/set",
+        serde_json::json!({"params": [{
+            "did": device_id, "siid": siid, "piid": piid, "value": value
+        }]}),
+    )
+    .await?;
+    check_prop_result(&resp, "set")
 }
 
-async fn mi_set_color_temp(_device_id: &str, _kelvin: u32) -> Result<String, String> {
-    Err("未接米家协议".to_string())
+async fn get_prop(device_id: &str, siid: u32, piid: u32) -> Result<String, String> {
+    let resp = cloud_call(
+        "/miotspec/prop/get",
+        serde_json::json!({"params": [{
+            "did": device_id, "siid": siid, "piid": piid
+        }]}),
+    )
+    .await?;
+    check_prop_result(&resp, "get")
+}
+
+/// prop/get and prop/set answer with result: [{did, siid, piid, code, value?}].
+fn check_prop_result(resp: &serde_json::Value, op: &str) -> Result<String, String> {
+    if let Some(items) = resp.get("result").and_then(|v| v.as_array()) {
+        if let Some(first) = items.first() {
+            let code = first.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
+            if code == 0 {
+                return Ok(first.to_string());
+            }
+            return Err(format!("prop/{op} 设备返回 code={code}: {first}"));
+        }
+    }
+    Err(format!("prop/{op} 响应异常: {resp}"))
+}
+
+async fn lamp_prop(
+    device_id: &str,
+    pick: fn(&spec::LampProps) -> Option<spec::PropRef>,
+    what: &str,
+) -> Result<spec::PropRef, String> {
+    let model = model_of(device_id).await?;
+    let props = app_state()
+        .spec
+        .lock()
+        .await
+        .lamp_props(&model)
+        .await
+        .map_err(|e| format!("解析 {model} 的 MIoT spec 失败: {e}"))?;
+    let prop = pick(&props)
+        .ok_or_else(|| format!("型号 {model} 的 spec 里没有 {what} 属性"))?;
+    if !prop.writable() {
+        return Err(format!(
+            "型号 {model} 的 {what} 属性（siid={} piid={}）在 spec 里不可写",
+            prop.siid, prop.piid
+        ));
+    }
+    Ok(prop)
+}
+
+async fn mi_set_power(device_id: &str, on: bool) -> Result<String, String> {
+    let prop = lamp_prop(device_id, |p| p.on.clone(), "on").await?;
+    set_prop(device_id, prop.siid, prop.piid, serde_json::json!(on)).await
+}
+
+async fn mi_set_brightness(device_id: &str, brightness: u8) -> Result<String, String> {
+    let prop = lamp_prop(device_id, |p| p.brightness.clone(), "brightness").await?;
+    set_prop(
+        device_id,
+        prop.siid,
+        prop.piid,
+        serde_json::json!(brightness),
+    )
+    .await
+}
+
+async fn mi_set_color_temp(device_id: &str, kelvin: u32) -> Result<String, String> {
+    let prop = lamp_prop(device_id, |p| p.color_temperature.clone(), "color-temperature")
+        .await?;
+    if let Some((min, max, _step)) = prop.value_range {
+        if (kelvin as f64) < min || (kelvin as f64) > max {
+            return Err(format!(
+                "色温 {kelvin}K 超出该型号范围 {min:.0}-{max:.0}K"
+            ));
+        }
+    }
+    set_prop(device_id, prop.siid, prop.piid, serde_json::json!(kelvin)).await
 }
 
 async fn mi_get_property(
-    _device_id: &str,
-    _siid: u32,
-    _piid: u32,
+    device_id: &str,
+    siid: u32,
+    piid: u32,
 ) -> Result<String, String> {
-    Err("未接米家协议".to_string())
+    get_prop(device_id, siid, piid).await
 }
 
 async fn mi_set_property(
-    _device_id: &str,
-    _siid: u32,
-    _piid: u32,
-    _value_json: &str,
+    device_id: &str,
+    siid: u32,
+    piid: u32,
+    value_json: &str,
 ) -> Result<String, String> {
-    Err("未接米家协议".to_string())
+    let value: serde_json::Value = serde_json::from_str(value_json)
+        .map_err(|e| format!("value_json 不是合法 JSON: {e}"))?;
+    set_prop(device_id, siid, piid, value).await
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // Warm the state (loads any cached session) without touching the
+    // cloud: startup stays instant, first tool call does the work.
+    let _ = app_state();
     let service = LampServer.serve(stdio()).await?;
     service.waiting().await?;
     Ok(())
