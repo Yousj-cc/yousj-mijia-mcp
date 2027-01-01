@@ -40,6 +40,9 @@ pub enum AuthError {
     Unexpected(String),
     /// QR code was not scanned within the server-provided timeout.
     QrTimeout,
+    /// No passToken available before exchange; distinct from a server
+    /// rejection such as code 70016.
+    MissingPassToken,
     /// Cloud API throttled the call; wait this many seconds before retrying.
     RateLimited { wait_second: u64 },
 }
@@ -52,6 +55,9 @@ impl fmt::Display for AuthError {
             AuthError::Crypto(e) => write!(f, "crypto error: {e}"),
             AuthError::Unexpected(m) => write!(f, "unexpected response: {m}"),
             AuthError::QrTimeout => write!(f, "qr login timed out"),
+            AuthError::MissingPassToken => {
+                write!(f, "missing passToken before exchange (lp did not provide one)")
+            }
             AuthError::RateLimited { wait_second } => {
                 write!(f, "rate limited, wait {wait_second}s")
             }
@@ -139,6 +145,38 @@ fn json_str(v: &serde_json::Value, key: &str) -> Option<String> {
     }
 }
 
+/// Desensitized step log: step name, HTTP status, server code/description
+/// and JSON key names only. Never log values of token/cookie/url fields.
+fn log_step(step: &str, status: Option<u16>, v: &serde_json::Value) {
+    let keys: Vec<&str> = match v.as_object() {
+        Some(map) => map.keys().map(|k| k.as_str()).collect(),
+        None => Vec::new(),
+    };
+    let code = v.get("code").map(|c| c.to_string()).unwrap_or_default();
+    let desc_full = v
+        .get("description")
+        .and_then(|d| d.as_str())
+        .unwrap_or("");
+    let desc: String = desc_full.chars().take(80).collect();
+    eprintln!(
+        "yousj-mijia: step={step} status={} code={code} desc={desc} keys={keys:?}",
+        status.map(|s| s.to_string()).unwrap_or_default()
+    );
+}
+
+fn json_keys(v: &serde_json::Value) -> Vec<String> {
+    match v.as_object() {
+        Some(map) => map.keys().cloned().collect(),
+        None => Vec::new(),
+    }
+}
+
+/// clientSign value: full percent-encoding of the base64 SHA1, so
+/// '+', '/' and '=' are all encoded.
+fn encode_client_sign(sign_raw: &str) -> String {
+    url::form_urlencoded::byte_serialize(sign_raw.as_bytes()).collect()
+}
+
 impl AuthClient {
     /// `device_id` should be stable per installation (persist it alongside
     /// the session); pass `None` to generate a fresh one.
@@ -177,6 +215,32 @@ impl AuthClient {
             .join("; ")
     }
 
+    /// Cookie header with exactly the named cookies that are present;
+    /// nothing outside the list is sent (no sdkVersion, no process cookies).
+    fn cookie_header_subset(&self, names: &[&str]) -> String {
+        names
+            .iter()
+            .filter_map(|name| {
+                self.cookies
+                    .get(*name)
+                    .map(|v| format!("{name}={v}"))
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+
+    /// The three cookies the exchange / sts requests are allowed to carry.
+    fn exchange_cookie_header(&self) -> String {
+        self.cookie_header_subset(&["deviceId", "passToken", "userId"])
+    }
+
+    fn assert_pass_token(&self) -> Result<()> {
+        match self.cookies.get("passToken") {
+            Some(v) if !v.is_empty() => Ok(()),
+            _ => Err(AuthError::MissingPassToken),
+        }
+    }
+
     fn absorb_cookies(&mut self, headers: &reqwest::header::HeaderMap) {
         for value in headers.get_all(reqwest::header::SET_COOKIE) {
             if let Ok(s) = value.to_str() {
@@ -194,11 +258,20 @@ impl AuthClient {
 
     /// GET without following redirects; returns (status, body).
     async fn get_once(&mut self, url: &str) -> Result<(reqwest::StatusCode, String)> {
+        let cookie = self.cookie_header();
+        self.get_once_with_cookie(url, &cookie).await
+    }
+
+    async fn get_once_with_cookie(
+        &mut self,
+        url: &str,
+        cookie: &str,
+    ) -> Result<(reqwest::StatusCode, String)> {
         let resp = self
             .http
             .get(url)
             .header(reqwest::header::USER_AGENT, &self.user_agent)
-            .header(reqwest::header::COOKIE, self.cookie_header())
+            .header(reqwest::header::COOKIE, cookie)
             .send()
             .await?;
         let status = resp.status();
@@ -207,15 +280,30 @@ impl AuthClient {
     }
 
     /// GET following redirects manually (max 10), collecting cookies at
-    /// every hop. Returns the final body.
+    /// every hop. Returns the final body. A `confirmUrl` query parameter
+    /// on the final URL is followed once (loop-guarded). Only host/path
+    /// of each hop is logged, never the query string.
     async fn get_follow(&mut self, url: &str) -> Result<String> {
+        let cookie = self.cookie_header();
+        self.get_follow_with_cookie(url, &cookie).await
+    }
+
+    async fn get_follow_with_cookie(&mut self, url: &str, cookie: &str) -> Result<String> {
         let mut current = url.to_string();
+        let mut followed_confirm = false;
         for _ in 0..10 {
+            if let Ok(parsed) = reqwest::Url::parse(&current) {
+                eprintln!(
+                    "yousj-mijia: sts hop host={} path={}",
+                    parsed.host_str().unwrap_or(""),
+                    parsed.path()
+                );
+            }
             let resp = self
                 .http
                 .get(&current)
                 .header(reqwest::header::USER_AGENT, &self.user_agent)
-                .header(reqwest::header::COOKIE, self.cookie_header())
+                .header(reqwest::header::COOKIE, cookie)
                 .send()
                 .await?;
             let status = resp.status();
@@ -235,6 +323,22 @@ impl AuthClient {
                     .to_string();
                 continue;
             }
+            if !followed_confirm {
+                if let Ok(parsed) = reqwest::Url::parse(&current) {
+                    let confirm = parsed
+                        .query_pairs()
+                        .find(|(k, _)| k == "confirmUrl")
+                        .map(|(_, v)| v.into_owned());
+                    if let Some(confirm_url) = confirm {
+                        followed_confirm = true;
+                        current = parsed
+                            .join(&confirm_url)
+                            .map(|u| u.to_string())
+                            .unwrap_or(confirm_url);
+                        continue;
+                    }
+                }
+            }
             return Ok(resp.text().await?);
         }
         Err(AuthError::Unexpected("too many redirects".into()))
@@ -243,8 +347,9 @@ impl AuthClient {
     /// Step 1+2: fetch login parameters and create a QR login.
     pub async fn begin_qr_login(&mut self) -> Result<QrLogin> {
         let step1_url = format!("{ACCOUNT_BASE}/pass/serviceLogin?sid={SID}&_json=true");
-        let (_status, body) = self.get_once(&step1_url).await?;
+        let (status, body) = self.get_once(&step1_url).await?;
         let step1 = parse_xiaomi_json(&body)?;
+        log_step("begin_service_login", Some(status.as_u16()), &step1);
 
         let mut params: Vec<(String, String)> = vec![("sid".to_string(), SID.to_string())];
         for key in ["qs", "callback", "_sign", "serviceParam"] {
@@ -258,13 +363,16 @@ impl AuthClient {
             .extend_pairs(params.iter().map(|(k, v)| (k.as_str(), v.as_str())))
             .finish();
         let qr_url = format!("{ACCOUNT_BASE}/longPolling/loginUrl?{query}");
-        let (_status, body) = self.get_once(&qr_url).await?;
+        let (status, body) = self.get_once(&qr_url).await?;
         let qr = parse_xiaomi_json(&body)?;
+        log_step("begin_login_url", Some(status.as_u16()), &qr);
 
-        let login_url = json_str(&qr, "loginUrl")
-            .ok_or_else(|| AuthError::Unexpected(format!("no loginUrl in {qr}")))?;
-        let poll_url = json_str(&qr, "lp")
-            .ok_or_else(|| AuthError::Unexpected(format!("no lp in {qr}")))?;
+        let login_url = json_str(&qr, "loginUrl").ok_or_else(|| {
+            AuthError::Unexpected(format!("no loginUrl, keys={:?}", json_keys(&qr)))
+        })?;
+        let poll_url = json_str(&qr, "lp").ok_or_else(|| {
+            AuthError::Unexpected(format!("no lp, keys={:?}", json_keys(&qr)))
+        })?;
         let timeout_secs = qr
             .get("timeout")
             .and_then(|v| v.as_u64())
@@ -286,38 +394,61 @@ impl AuthClient {
     /// do not retry it in a tight loop. On [`AuthError::QrTimeout`] the
     /// caller should start over with a fresh [`AuthClient::begin_qr_login`].
     pub async fn wait_qr_login(&mut self, qr: &QrLogin) -> Result<Session> {
-        let resp = self
-            .http
-            .get(&qr.poll_url)
-            .header(reqwest::header::USER_AGENT, &self.user_agent)
-            .header(reqwest::header::COOKIE, self.cookie_header())
-            .timeout(Duration::from_secs(qr.timeout_secs + 10))
-            .send()
-            .await;
-        let resp = match resp {
-            Ok(r) => r,
-            Err(e) if e.is_timeout() => return Err(AuthError::QrTimeout),
-            Err(e) => return Err(AuthError::Http(e)),
-        };
-        self.absorb_cookies(resp.headers());
-        let body = resp.text().await?;
-        // A successful scan returns a JSON object; an expired/unscanned
-        // code returns something unparseable or an error code.
-        let parsed = parse_xiaomi_json(&body)
-            .map_err(|_| AuthError::QrTimeout)?;
-        if let Some(location) = json_str(&parsed, "location") {
-            // Some flows hand back a location to follow before cookies land.
-            let _ = self.get_follow(&location).await;
-        }
-        if !self.cookies.contains_key("passToken") {
+        // The lp response on a successful scan is a complete login
+        // payload (passToken + nonce + ssecurity + location): exchange
+        // it directly. Do NOT follow `location` bare and do NOT re-run
+        // serviceLogin afterwards on the QR path. The lp endpoint may
+        // answer early with a fresh lp URL; continue polling only on an
+        // explicit new lp, bounded, and never retry on network errors
+        // or a single-request timeout.
+        let deadline = std::time::Instant::now() + Duration::from_secs(qr.timeout_secs);
+        let mut poll_url = qr.poll_url.clone();
+        let mut continues = 0u32;
+        loop {
+            if std::time::Instant::now() >= deadline {
+                return Err(AuthError::QrTimeout);
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            let resp = self
+                .http
+                .get(&poll_url)
+                .header(reqwest::header::USER_AGENT, &self.user_agent)
+                .header(reqwest::header::COOKIE, self.cookie_header())
+                .timeout(remaining)
+                .send()
+                .await;
+            let resp = match resp {
+                Ok(r) => r,
+                Err(e) if e.is_timeout() => return Err(AuthError::QrTimeout),
+                Err(e) => return Err(AuthError::Http(e)),
+            };
+            let status = resp.status();
+            self.absorb_cookies(resp.headers());
+            let body = resp.text().await?;
+            let parsed = parse_xiaomi_json(&body)?;
+            log_step("lp_poll", Some(status.as_u16()), &parsed);
             if let Some(pt) = json_str(&parsed, "passToken") {
                 self.cookies.insert("passToken".to_string(), pt);
+                if let Some(uid) = json_str(&parsed, "userId") {
+                    self.cookies.insert("userId".to_string(), uid);
+                }
+                if let Some(cuid) = json_str(&parsed, "cUserId") {
+                    self.cookies.insert("cUserId".to_string(), cuid);
+                }
+                if let Some(ss) = json_str(&parsed, "ssecurity") {
+                    self.cookies.insert("ssecurity".to_string(), ss);
+                }
+                return self.finish_exchange(&parsed).await;
+            }
+            match json_str(&parsed, "lp") {
+                Some(lp) if continues < 10 && std::time::Instant::now() < deadline => {
+                    continues += 1;
+                    poll_url = lp;
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                _ => return Err(AuthError::QrTimeout),
             }
         }
-        if let Some(uid) = json_str(&parsed, "userId") {
-            self.cookies.entry("userId".to_string()).or_insert(uid);
-        }
-        self.exchange_service().await
     }
 
     /// Mint a fresh session from a previously saved passToken, without
@@ -327,6 +458,9 @@ impl AuthClient {
         pass_token: &str,
         user_id: &str,
     ) -> Result<Session> {
+        if pass_token.is_empty() {
+            return Err(AuthError::MissingPassToken);
+        }
         self.cookies
             .insert("passToken".to_string(), pass_token.to_string());
         self.cookies
@@ -336,39 +470,76 @@ impl AuthClient {
 
     /// Steps 4+5: passToken cookies -> ssecurity + serviceToken.
     async fn exchange_service(&mut self) -> Result<Session> {
+        self.assert_pass_token()?;
         let url = format!("{ACCOUNT_BASE}/pass/serviceLogin?sid={SID}&_json=True");
-        let (_status, body) = self.get_once(&url).await?;
+        let cookie = self.exchange_cookie_header();
+        let (status, body) = self.get_once_with_cookie(&url, &cookie).await?;
         let resp = parse_xiaomi_json(&body)?;
+        log_step("exchange_service_login", Some(status.as_u16()), &resp);
+        self.finish_exchange_inner(&resp, false).await
+    }
 
-        let nonce = json_str(&resp, "nonce")
-            .ok_or_else(|| AuthError::Unexpected(format!("no nonce in {resp}")))?;
-        let ssecurity = json_str(&resp, "ssecurity")
-            .ok_or_else(|| AuthError::Unexpected(format!("no ssecurity in {resp}")))?;
-        let location = json_str(&resp, "location")
-            .ok_or_else(|| AuthError::Unexpected(format!("no location in {resp}")))?;
+    /// nonce + ssecurity + location (from lp or serviceLogin) ->
+    /// serviceToken cookie via sts clientSign.
+    async fn finish_exchange(&mut self, resp: &serde_json::Value) -> Result<Session> {
+        self.finish_exchange_inner(resp, true).await
+    }
+
+    async fn finish_exchange_inner(
+        &mut self,
+        resp: &serde_json::Value,
+        allow_fallback: bool,
+    ) -> Result<Session> {
+        log_step("finish_exchange", None, resp);
+        let nonce = json_str(resp, "nonce");
+        let ssecurity = json_str(resp, "ssecurity")
+            .or_else(|| self.cookies.get("ssecurity").cloned());
+        let location = json_str(resp, "location");
+        let (nonce, ssecurity, location) = match (nonce, ssecurity, location) {
+            (Some(n), Some(s), Some(l)) => {
+                if self.assert_pass_token().is_err() {
+                    eprintln!(
+                        "yousj-mijia: warning: direct exchange without passToken,                          session will not be silently refreshable"
+                    );
+                }
+                (n, s, l)
+            }
+            _ if allow_fallback => {
+                // lp payload incomplete: one serviceLogin round with the
+                // three-cookie subset. This path needs passToken.
+                self.assert_pass_token()?;
+                return Box::pin(self.exchange_service()).await;
+            }
+            _ => {
+                return Err(AuthError::Unexpected(format!(
+                    "incomplete exchange response, keys={:?}",
+                    json_keys(resp)
+                )))
+            }
+        };
 
         // clientSign = quote(base64(SHA1("nonce={nonce}&{ssecurity}")))
         let sign_raw = B64.encode(Sha1::digest(
             format!("nonce={nonce}&{ssecurity}").as_bytes(),
         ));
-        let client_sign: String =
-            url::form_urlencoded::byte_serialize(sign_raw.as_bytes()).collect();
+        let client_sign = encode_client_sign(&sign_raw);
         let sep = if location.contains('?') { '&' } else { '?' };
         let sts_url = format!("{location}{sep}clientSign={client_sign}");
-        let _ = self.get_follow(&sts_url).await?;
+        let cookie = self.exchange_cookie_header();
+        let _ = self.get_follow_with_cookie(&sts_url, &cookie).await?;
 
         let service_token = self
             .cookies
             .get("serviceToken")
             .cloned()
             .ok_or_else(|| AuthError::Unexpected("no serviceToken cookie after sts".into()))?;
-        let user_id = json_str(&resp, "userId")
+        let user_id = json_str(resp, "userId")
             .or_else(|| self.cookies.get("userId").cloned())
             .ok_or_else(|| AuthError::Unexpected("no userId".into()))?;
 
         Ok(Session {
             user_id,
-            c_user_id: json_str(&resp, "cUserId")
+            c_user_id: json_str(resp, "cUserId")
                 .or_else(|| self.cookies.get("cUserId").cloned()),
             ssecurity,
             service_token,
@@ -440,5 +611,48 @@ impl AuthClient {
             }
         }
         Ok(value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exchange_cookie_subset_is_exactly_three() {
+        let mut client = AuthClient::new(Some("dev123".to_string())).unwrap();
+        client
+            .cookies
+            .insert("passToken".to_string(), "pt".to_string());
+        client
+            .cookies
+            .insert("userId".to_string(), "42".to_string());
+        client
+            .cookies
+            .insert("cUserId".to_string(), "c42".to_string());
+        let header = client.exchange_cookie_header();
+        let keys: std::collections::HashSet<&str> = header
+            .split("; ")
+            .filter_map(|pair| pair.split_once('=').map(|(k, _)| k))
+            .collect();
+        assert_eq!(
+            keys,
+            ["deviceId", "passToken", "userId"].into_iter().collect()
+        );
+        assert!(!header.contains("sdkVersion"));
+    }
+
+    #[test]
+    fn client_sign_encoding_covers_plus_slash_equals() {
+        assert_eq!(encode_client_sign("ab+cd/ef="), "ab%2Bcd%2Fef%3D");
+    }
+
+    #[test]
+    fn missing_pass_token_is_distinct_error() {
+        let client = AuthClient::new(Some("dev123".to_string())).unwrap();
+        assert!(matches!(
+            client.assert_pass_token(),
+            Err(AuthError::MissingPassToken)
+        ));
     }
 }

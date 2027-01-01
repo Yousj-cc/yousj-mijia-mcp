@@ -177,6 +177,8 @@ struct App {
     /// Cloud API client (connection pool reuse; api_call takes &self).
     api_auth: AuthClient,
     session: Mutex<Option<Session>>,
+    /// Whether the one silent passToken refresh for this process ran.
+    refresh_attempted: Mutex<bool>,
     gate: CloudGate,
     device_cache: DeviceListCache,
     spec: Mutex<SpecClient>,
@@ -229,6 +231,7 @@ fn app_state() -> &'static App {
             login_auth: Mutex::new(login_auth),
             api_auth,
             session: Mutex::new(session),
+            refresh_attempted: Mutex::new(false),
             gate: CloudGate::default(),
             device_cache: DeviceListCache::default(),
             spec: Mutex::new(SpecClient::new(dir.join("spec_cache"))),
@@ -239,8 +242,41 @@ fn app_state() -> &'static App {
 }
 
 async fn current_session() -> Result<Session, String> {
-    app_state()
-        .session
+    let app = app_state();
+    // One silent refresh per process: cached session + passToken ->
+    // fresh session via serviceLogin (three-cookie subset). On failure
+    // keep the old cache and wait for an explicit scan instruction;
+    // never auto-generate a QR code here.
+    {
+        let mut attempted = app.refresh_attempted.lock().await;
+        if !*attempted {
+            *attempted = true;
+            let cached = app.session.lock().await.clone();
+            if let Some(cached) = cached {
+                if let Some(pass_token) = cached.pass_token.clone().filter(|t| !t.is_empty()) {
+                    let mut auth = app.login_auth.lock().await;
+                    match auth
+                        .session_from_pass_token(&pass_token, &cached.user_id)
+                        .await
+                    {
+                        Ok(fresh) => {
+                            if let Err(e) = save_session(&app.state_dir, &fresh) {
+                                eprintln!("yousj-mijia: save refreshed session failed: {e}");
+                            }
+                            *app.session.lock().await = Some(fresh);
+                            eprintln!("yousj-mijia: session silently refreshed");
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "yousj-mijia: silent refresh failed, keeping cache: {e}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    app.session
         .lock()
         .await
         .clone()
@@ -290,6 +326,7 @@ async fn mi_login_qr() -> Result<String, String> {
                     eprintln!("yousj-mijia: save session failed: {e}");
                 }
                 *app.session.lock().await = Some(session);
+                *app.refresh_attempted.lock().await = false;
                 eprintln!("yousj-mijia: qr login ok, session cached");
             }
             Err(e) => {
