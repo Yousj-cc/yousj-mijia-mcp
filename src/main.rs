@@ -433,6 +433,79 @@ async fn fetch_room_map() -> HashMap<String, String> {
     }
 }
 
+/// did -> {power, brightness, color_temp} for online lights, one batched
+/// prop/get. Any failure degrades to an empty map (fields become null).
+async fn fetch_light_states(
+    list: &[serde_json::Value],
+) -> HashMap<String, serde_json::Value> {
+    let mut params: Vec<serde_json::Value> = Vec::new();
+    // (did, siid, piid) -> field name
+    let mut fields: HashMap<(String, u64, u64), &'static str> = HashMap::new();
+    for device in list {
+        let online = device.get("isOnline").and_then(|v| v.as_bool()).unwrap_or(false);
+        let model = device.get("model").and_then(|v| v.as_str()).unwrap_or("");
+        let did = match device.get("did").and_then(|v| v.as_str()) {
+            Some(d) => d,
+            None => continue,
+        };
+        if !online || !(model.contains("light") || model.contains("lamp")) {
+            continue;
+        }
+        let props = match app_state().spec.lock().await.lamp_props(model).await {
+            Ok(p) => p,
+            Err(_) => continue,
+        };
+        for (prop, field) in [
+            (props.on.clone(), "power"),
+            (props.brightness.clone(), "brightness"),
+            (props.color_temperature.clone(), "color_temp"),
+        ] {
+            if let Some(prop) = prop {
+                params.push(serde_json::json!({
+                    "did": did, "siid": prop.siid, "piid": prop.piid
+                }));
+                fields.insert(
+                    (did.to_string(), prop.siid as u64, prop.piid as u64),
+                    field,
+                );
+            }
+        }
+    }
+    if params.is_empty() {
+        return HashMap::new();
+    }
+    let resp = match cloud_call(
+        "/miotspec/prop/get",
+        serde_json::json!({"params": params}),
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("yousj-mijia: light state lookup failed: {e}");
+            return HashMap::new();
+        }
+    };
+    let mut states: HashMap<String, serde_json::Value> = HashMap::new();
+    if let Some(items) = resp.get("result").and_then(|v| v.as_array()) {
+        for item in items {
+            if item.get("code").and_then(|v| v.as_i64()) != Some(0) {
+                continue;
+            }
+            let did = item.get("did").and_then(|v| v.as_str()).unwrap_or("");
+            let siid = item.get("siid").and_then(|v| v.as_u64()).unwrap_or(0);
+            let piid = item.get("piid").and_then(|v| v.as_u64()).unwrap_or(0);
+            if let Some(field) = fields.get(&(did.to_string(), siid, piid)) {
+                let entry = states
+                    .entry(did.to_string())
+                    .or_insert_with(|| serde_json::json!({}));
+                entry[field] = item.get("value").cloned().unwrap_or(serde_json::Value::Null);
+            }
+        }
+    }
+    states
+}
+
 async fn mi_list_devices() -> Result<String, String> {
     let value = fetch_device_list().await?;
     let rooms = fetch_room_map().await;
@@ -441,6 +514,7 @@ async fn mi_list_devices() -> Result<String, String> {
         .and_then(|r| r.get("list"))
         .and_then(|v| v.as_array())
         .ok_or_else(|| format!("device_list 响应里没有 result.list: {value}"))?;
+    let states = fetch_light_states(list).await;
     let devices: Vec<serde_json::Value> = list
         .iter()
         .filter(|device| !is_camera(device))
@@ -454,6 +528,21 @@ async fn mi_list_devices() -> Result<String, String> {
                     .get("did")
                     .and_then(|v| v.as_str())
                     .and_then(|did| rooms.get(did)),
+                "power": device
+                    .get("did")
+                    .and_then(|v| v.as_str())
+                    .and_then(|did| states.get(did))
+                    .and_then(|st| st.get("power")),
+                "brightness": device
+                    .get("did")
+                    .and_then(|v| v.as_str())
+                    .and_then(|did| states.get(did))
+                    .and_then(|st| st.get("brightness")),
+                "color_temp": device
+                    .get("did")
+                    .and_then(|v| v.as_str())
+                    .and_then(|did| states.get(did))
+                    .and_then(|st| st.get("color_temp")),
             })
         })
         .collect();
