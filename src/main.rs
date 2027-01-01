@@ -388,8 +388,54 @@ async fn remember_models(value: &serde_json::Value) {
     }
 }
 
+/// did -> room name, from /homeroom/gethome (homelist + share_home_list,
+/// each home's roomlist carries name + dids).
+fn parse_room_map(value: &serde_json::Value) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let result = match value.get("result") {
+        Some(r) => r,
+        None => return map,
+    };
+    for homes_key in ["homelist", "share_home_list"] {
+        if let Some(homes) = result.get(homes_key).and_then(|v| v.as_array()) {
+            for home in homes {
+                if let Some(rooms) = home.get("roomlist").and_then(|v| v.as_array()) {
+                    for room in rooms {
+                        if let (Some(name), Some(dids)) = (
+                            room.get("name").and_then(|v| v.as_str()),
+                            room.get("dids").and_then(|v| v.as_array()),
+                        ) {
+                            for did in dids.iter().filter_map(|d| d.as_str()) {
+                                map.insert(did.to_string(), name.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    map
+}
+
+async fn fetch_room_map() -> HashMap<String, String> {
+    // Room names are decoration: never fail the device list over them.
+    match cloud_call(
+        "/homeroom/gethome",
+        serde_json::json!({"fg": true, "fetch_share": true, "fetch_share_dev": true, "limit": 300, "app_ver": 7}),
+    )
+    .await
+    {
+        Ok(value) => parse_room_map(&value),
+        Err(e) => {
+            eprintln!("yousj-mijia: room lookup failed, listing without rooms: {e}");
+            HashMap::new()
+        }
+    }
+}
+
 async fn mi_list_devices() -> Result<String, String> {
     let value = fetch_device_list().await?;
+    let rooms = fetch_room_map().await;
     let list = value
         .get("result")
         .and_then(|r| r.get("list"))
@@ -404,6 +450,10 @@ async fn mi_list_devices() -> Result<String, String> {
                 "device_id": device.get("did"),
                 "model": device.get("model"),
                 "online": device.get("isOnline"),
+                "room": device
+                    .get("did")
+                    .and_then(|v| v.as_str())
+                    .and_then(|did| rooms.get(did)),
             })
         })
         .collect();
@@ -548,4 +598,29 @@ async fn main() -> anyhow::Result<()> {
     let service = LampServer.serve(stdio()).await?;
     service.waiting().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod room_tests {
+    use super::*;
+
+    #[test]
+    fn parse_room_map_covers_homelist_and_share() {
+        let value = serde_json::json!({
+            "result": {
+                "homelist": [{"roomlist": [
+                    {"name": "阳台房", "dids": ["1", "2"]},
+                    {"name": "客厅", "dids": ["3"]}
+                ]}],
+                "share_home_list": [{"roomlist": [
+                    {"name": "次卧", "dids": ["4"]}
+                ]}]
+            }
+        });
+        let map = parse_room_map(&value);
+        assert_eq!(map.get("1").map(|s| s.as_str()), Some("阳台房"));
+        assert_eq!(map.get("3").map(|s| s.as_str()), Some("客厅"));
+        assert_eq!(map.get("4").map(|s| s.as_str()), Some("次卧"));
+        assert_eq!(map.len(), 4);
+    }
 }
